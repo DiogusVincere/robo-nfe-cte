@@ -1,0 +1,5 @@
+# Dependências do robô (Python 3.12+)
+requests>=2.31
+lxml>=5.0
+cryptography>=42.0
+openpyxl>=3.1

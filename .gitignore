@@ -1,0 +1,27 @@
+# Saída do robô (pastas por empresa, estado, relatórios)
+saida_dfe/
+demo/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Certificados e chaves: nunca entram no repositório
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Configuração local e segredos
+.env
+empresas.json
+
+# Planilhas geradas
+*.xlsx
+
+# Editores e sistema
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
