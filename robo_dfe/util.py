@@ -13,6 +13,14 @@ from typing import Optional
 from lxml import etree
 
 
+# Parser sem entidades externas e sem rede: o XML vem da SEFAZ, mas não custa fechar a porta (XXE).
+PARSER_SEGURO = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+
+
+def ler_xml(dados: bytes):
+    return etree.fromstring(dados, parser=PARSER_SEGURO)
+
+
 def digitos(v) -> str:
     return re.sub(r'\D', '', str(v or ''))
 

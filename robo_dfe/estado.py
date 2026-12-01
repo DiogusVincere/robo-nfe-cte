@@ -28,6 +28,17 @@ class Estado:
         for k, v in self.VAZIO.items():
             self.dados.setdefault(k, json.loads(json.dumps(v)))
 
+    def conferir_ambiente(self, ambiente: str):
+        """O NSU de homologação não vale em produção (e vice-versa): um estado é de um ambiente só."""
+        atual = self.dados.get('ambiente')
+        if atual and atual != ambiente:
+            nomes = {'1': 'produção', '2': 'homologação'}
+            raise RuntimeError(f'{self.arquivo} é do ambiente de {nomes.get(atual, atual)}; use outra pasta para '
+                               f'{nomes.get(ambiente, ambiente)}')
+        if not atual:
+            self.dados['ambiente'] = ambiente
+            self.gravar()
+
     def gravar(self):
         tmp = self.arquivo.with_suffix('.tmp')
         tmp.write_text(json.dumps(self.dados, ensure_ascii=False, indent=1, sort_keys=True), 'utf-8')
@@ -70,7 +81,8 @@ class Estado:
     def registrar_resumo(self, cnpj: str, chave: str, info: dict):
         atual = self.dados['resumos'].setdefault(cnpj, {}).get(chave, {})
         self.dados['resumos'][cnpj][chave] = {**info, 'ciencia': atual.get('ciencia'),
-                                              'downloads': atual.get('downloads', 0)}
+                                              'downloads': atual.get('downloads', 0),
+                                              'falhas_ciencia': atual.get('falhas_ciencia', 0)}
         self.gravar()
 
     def marcar_ciencia(self, cnpj: str, chave: str, quando: Optional[dt.datetime] = None):
@@ -81,6 +93,13 @@ class Estado:
     def contar_download(self, cnpj: str, chave: str):
         if chave in self.resumos(cnpj):
             self.dados['resumos'][cnpj][chave]['downloads'] = self.resumos(cnpj)[chave].get('downloads', 0) + 1
+            self.gravar()
+
+    def contar_falha_ciencia(self, cnpj: str, chave: str):
+        """Ciência recusada para esta chave; depois de 3, ela sai da fila de manifestação (e não trava as outras)."""
+        if chave in self.resumos(cnpj):
+            info = self.dados['resumos'][cnpj][chave]
+            info['falhas_ciencia'] = info.get('falhas_ciencia', 0) + 1
             self.gravar()
 
     def resolver_resumo(self, cnpj: str, chave: str):

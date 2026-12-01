@@ -18,7 +18,7 @@ from typing import Callable, Optional, Protocol
 from lxml import etree
 
 from .leitura import decodificar_doczip
-from .util import digitos, grupo, nome_local, texto, texto_filho
+from .util import digitos, grupo, ler_xml, nome_local, texto, texto_filho
 
 log = logging.getLogger('dfe')
 
@@ -93,7 +93,7 @@ def _envelope(corpo) -> bytes:
 
 def _corpo_soap(conteudo: bytes):
     """O primeiro elemento dentro de Body; levanta ErroSefaz com o texto de um SOAP Fault."""
-    raiz = etree.fromstring(conteudo)
+    raiz = ler_xml(conteudo)
     fault = grupo(raiz, 'Fault')
     if fault is not None:
         raise ErroSefaz(f"SOAP Fault: {texto(fault, 'Text') or texto(fault, 'faultstring') or 'sem descrição'}")
@@ -113,7 +113,11 @@ class _ComRetentativas:
         for tentativa in range(len(self.BACKOFF) + 1):
             try:
                 status, conteudo = transporte.post(url, corpo, headers)
-            except Exception as e:                                       # rede/timeout: passageiro
+            except Exception as e:
+                # Erro de TLS (certificado recusado, cadeia do servidor desconhecida) não melhora repetindo: falha
+                # já, em vez de dormir 65 s por serviço e por empresa. O resto (queda, timeout) é passageiro.
+                if any(c.__name__ in ('SSLError', 'SSLCertVerificationError') for c in type(e).__mro__):
+                    raise ErroSefaz(f'falha de TLS com a SEFAZ (certificado ou cadeia): {e}') from e
                 status, conteudo = f'rede: {type(e).__name__}', b''
             if status == 200:
                 return conteudo
@@ -209,7 +213,8 @@ class ClienteManifestacao(_ComRetentativas):
     def lote(self, cnpj: str, chaves: list[str], id_lote: int, agora: Optional[dt.datetime] = None) -> bytes:
         if not 1 <= len(chaves) <= self.POR_LOTE:
             raise ValueError(f'um lote de eventos tem de 1 a {self.POR_LOTE} chaves')
-        agora = agora or dt.datetime.now(dt.timezone(dt.timedelta(hours=-3)))
+        # 1 minuto para trás: a SEFAZ rejeita evento "no futuro", e o relógio da máquina pode estar adiantado.
+        agora = agora or (dt.datetime.now(dt.timezone(dt.timedelta(hours=-3))) - dt.timedelta(minutes=1))
         # O envEvento é montado e ASSINADO como documento próprio, e só depois entra no SOAP: a SEFAZ confere a
         # assinatura no envEvento destacado da mensagem; com o C14N inclusivo, assinar já dentro do envelope poria
         # o namespace do SOAP no digest e a assinatura não bateria (rejeição 297).

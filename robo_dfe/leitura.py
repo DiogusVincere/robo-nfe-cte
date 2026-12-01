@@ -13,10 +13,9 @@ import gzip
 from decimal import Decimal
 from typing import Optional
 
-from lxml import etree
 
 from .modelos import Documento
-from .util import data_de, decimal, digitos, filho, grupo, nome_local, texto, texto_filho
+from .util import data_de, decimal, digitos, filho, grupo, ler_xml, nome_local, texto, texto_filho
 
 # Eventos que tiram a nota de circulação
 CANCELAMENTO_NFE = {'110111': 'cancelamento', '110112': 'cancelamento por substituição'}
@@ -112,32 +111,28 @@ def ler_evento(raiz, nsu: int, xml: str, schema: str, tipo: str) -> Documento:
         protocolo=texto(ret if ret is not None else raiz, 'nProt') or '')
 
 
-def _tomador_cte(inf) -> tuple[str, str]:
-    """(papel do tomador, CNPJ/CPF do tomador). CT-e: ide/toma3/toma (0..3) ou ide/toma4 (outro, com CNPJ próprio).
+def _tomador_cte(inf) -> tuple[str, str, str]:
+    """(papel do tomador, CNPJ/CPF do tomador, nome do tomador). CT-e: ide/toma3/toma (0..3) ou ide/toma4 (outro, com CNPJ próprio).
     CT-e OS: infCte/toma, com CNPJ próprio."""
     ide = filho(inf, 'ide')
     toma3 = filho(ide, 'toma3')
     if toma3 is not None:
         quem = TOMADOR_CTE.get(texto_filho(toma3, 'toma') or '', '')
-        return quem, _cnpj_ou_cpf(filho(inf, GRUPO_DO_PARTICIPANTE.get(quem, ''))) if quem else ''
+        grupo_ = filho(inf, GRUPO_DO_PARTICIPANTE.get(quem, '')) if quem else None
+        return quem, _cnpj_ou_cpf(grupo_), texto_filho(grupo_, 'xNome') or ''
     for el in (filho(ide, 'toma4'), filho(inf, 'toma')):
         if el is not None:
-            return 'outro', _cnpj_ou_cpf(el)
-    return '', ''
+            return 'outro', _cnpj_ou_cpf(el), texto_filho(el, 'xNome') or ''
+    return '', '', ''
 
 
 def ler_cte(raiz, nsu: int, xml: str, schema: str) -> Documento:
     inf = grupo(raiz, 'infCte')
     ide, emit = filho(inf, 'ide'), filho(inf, 'emit')
     prot = grupo(raiz, 'infProt')
-    _quem, cnpj_tomador = _tomador_cte(inf)
+    _quem, cnpj_tomador, nome_tomador = _tomador_cte(inf)
     participantes = {nome: _cnpj_ou_cpf(filho(inf, tag)) for nome, tag in GRUPO_DO_PARTICIPANTE.items()}
     participantes = {k: v for k, v in participantes.items() if v}
-    nome_tomador = ''
-    for nome, tag in GRUPO_DO_PARTICIPANTE.items():
-        if participantes.get(nome) == cnpj_tomador:
-            nome_tomador = texto_filho(filho(inf, tag), 'xNome') or ''
-            break
     cstat = texto(prot, 'cStat') or '100'
     return Documento(
         tipo='cte', nsu=nsu, chave=texto(prot, 'chCTe') or _chave_do_id(inf, 'CTe'), xml=xml, schema=schema,
@@ -163,7 +158,7 @@ LEITORES = {
 
 def ler_documento(xml: str, nsu: int = 0, schema: str = '', cnpj_empresa: str = '') -> Documento:
     """Lê qualquer documento distribuído. Levanta ValueError para um tipo desconhecido (o chamador decide)."""
-    raiz = etree.fromstring(xml.encode('utf-8'))
+    raiz = ler_xml(xml.encode('utf-8'))
     leitor = LEITORES.get(nome_local(raiz))
     if leitor is None:
         raise ValueError(f'documento de tipo desconhecido: <{nome_local(raiz)}> (schema {schema or "?"})')
@@ -184,7 +179,9 @@ def papel_de(doc: Documento, cnpj_empresa: str) -> str:
     if doc.eh_evento:
         return 'evento'
     if doc.emitente_cnpj == cnpj:
-        return 'saida'
+        # NF-e de ENTRADA emitida pela própria empresa (tpNF 0: compra de produtor rural, de pessoa física,
+        # devolução recebida…) é entrada, não saída
+        return 'entrada' if doc.tipo_operacao == '0' else 'saida'
     if doc.tipo == 'resumo_nfe' or doc.destinatario_cnpj == cnpj:
         return 'entrada'                                # o resumo só é distribuído ao destinatário
     if doc.participantes.get('transportador') == cnpj:

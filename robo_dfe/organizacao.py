@@ -14,8 +14,8 @@ sobrescrito com conteúdo diferente: um arquivo igual vira "já estava"; um dife
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Optional
 
 from .modelos import Documento
 from .util import nome_seguro, pasta_da_competencia
@@ -78,15 +78,19 @@ def gravar_sem_sobrescrever(destino: Path, conteudo: str) -> tuple[Path, bool]:
             return candidato, False
         n += 1
         candidato = destino.with_name(f'{destino.stem} ({n}){destino.suffix}')
-    caminho_longo(candidato).write_bytes(dados)
+    tmp = caminho_longo(candidato.with_name(candidato.name + '.tmp'))
+    tmp.write_bytes(dados)                                                 # grava inteiro e só então troca:
+    tmp.replace(caminho_longo(candidato))                                  # queda no meio não deixa XML pela metade
     return candidato, True
 
 
-def salvar(doc: Documento, pasta_cliente: Path) -> Optional[Path]:
+def salvar(doc: Documento, pasta_cliente: Path) -> Path:
     """Grava o documento na pasta do mês dele. Quando chega o XML completo de uma NF-e, o resumo dela é apagado
     (o robô só apaga o que ele mesmo gravou na pasta de resumos)."""
+    if not re.fullmatch(r'\d{44}', doc.chave or ''):
+        raise ValueError(f'chave de acesso inválida: {doc.chave!r}')         # vira quarentena, com aviso
     if doc.competencia is None:
-        return None
+        raise ValueError('documento sem data de emissão')
     pasta_mes = pasta_da_competencia(pasta_cliente, doc.competencia)
     caminho, _novo = gravar_sem_sobrescrever(pasta_mes / subpasta(doc) / nome_do_arquivo(doc), doc.xml)
     if doc.tipo == 'nfe':

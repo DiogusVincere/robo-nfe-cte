@@ -110,7 +110,13 @@ class Documento:
 
     @property
     def competencia(self) -> Optional[Competencia]:
-        return Competencia.de_data(self.emissao) if self.emissao else None
+        """Mês da emissão; sem data legível, o AAMM da chave de acesso (posições 3 a 6) — documento nenhum fica
+        sem pasta."""
+        if self.emissao:
+            return Competencia.de_data(self.emissao)
+        if len(self.chave) == 44 and self.chave.isdigit() and 1 <= int(self.chave[4:6]) <= 12:
+            return Competencia(2000 + int(self.chave[2:4]), int(self.chave[4:6]))
+        return None
 
     @property
     def eh_evento(self) -> bool:

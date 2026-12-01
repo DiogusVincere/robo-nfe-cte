@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Callable, ContextManager, Optional
@@ -55,6 +56,7 @@ class ResultadoEmpresa:
     documentos: list = dataclasses.field(default_factory=list)   # [(Documento, Path|None)]
     avisos: list = dataclasses.field(default_factory=list)
     erros: list = dataclasses.field(default_factory=list)
+    bloqueado: set = dataclasses.field(default_factory=set)        # serviços que levaram 656 nesta execução
 
 
 def _agora() -> dt.datetime:
@@ -82,6 +84,7 @@ class Coletor:
             if ret.cstat == CONSUMO_INDEVIDO:
                 self.estado.aguardar(servico, cnpj, self.relogio() + self.cfg.espera_apos_fila_vazia)
                 res.avisos.append(f'{nome}: SEFAZ recusou por consumo indevido (656) — nova tentativa em 1 hora')
+                res.bloqueado.add(servico)
                 return
             if ret.cstat not in (NENHUM_DOCUMENTO, DOCUMENTOS_LOCALIZADOS):
                 raise ErroSefaz(f'{nome}: [{ret.cstat}] {ret.motivo}')
@@ -95,6 +98,13 @@ class Coletor:
         res.avisos.append(f'{nome}: parei no teto de {self.cfg.max_chamadas_por_servico} consultas com documentos '
                           f'ainda na fila — a próxima execução continua do NSU {ult}')
 
+    def _quarentena(self, cnpj: str, nsu: int, xml: str, motivo: str, res: ResultadoEmpresa) -> None:
+        """Documento que não deu para ler ou gravar: guardado à parte, com aviso, para não travar a fila do NSU."""
+        destino = self.cfg.pasta_estado / 'nao_reconhecidos' / cnpj / f'{nsu:015d}.xml'
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(xml, 'utf-8')
+        res.avisos.append(f'NSU {nsu}: {motivo} — guardado em {destino}')
+
     def _processar(self, empresa: Empresa, brutos: list, res: ResultadoEmpresa) -> None:
         cnpj = empresa.cnpj
         docs: list[Documento] = []
@@ -102,17 +112,19 @@ class Coletor:
             try:
                 docs.append(ler_documento(xml, nsu, schema, cnpj))
             except Exception as e:                                       # schema novo/desconhecido: guarda e avisa
-                destino = self.cfg.pasta_estado / 'nao_reconhecidos' / cnpj / f'{nsu:015d}.xml'
-                destino.parent.mkdir(parents=True, exist_ok=True)
-                destino.write_text(xml, 'utf-8')
-                res.avisos.append(f'NSU {nsu}: documento não reconhecido ({schema or e}) — guardado em {destino}')
-        ja_vistas = self.estado.canceladas(cnpj)
-        novas = {k: v for k, v in cancelamentos(docs).items() if k not in ja_vistas}
-        self.estado.registrar_canceladas(cnpj, novas)
+                self._quarentena(cnpj, nsu, xml, f'documento não reconhecido ({schema or e})', res)
+        ja_vistas = dict(self.estado.canceladas(cnpj))                  # cópia: o estado muda logo abaixo
+        deste_lote = cancelamentos(docs)
+        self.estado.registrar_canceladas(cnpj, deste_lote)
         canceladas = self.estado.canceladas(cnpj)
         for doc in docs:
             if not doc.eh_evento and doc.chave in canceladas:
                 doc.situacao = 'cancelada'
+            try:
+                caminho = salvar(doc, empresa.pasta)
+            except Exception as e:                                       # arquivo travado, nome inválido…
+                self._quarentena(cnpj, doc.nsu, doc.xml, f'não consegui gravar {doc.rotulo} {doc.chave} ({e})', res)
+                continue
             if doc.tipo == 'resumo_nfe' and doc.papel == 'entrada':
                 if doc.situacao == 'autorizada':
                     self.estado.registrar_resumo(cnpj, doc.chave, {
@@ -126,26 +138,41 @@ class Coletor:
                 res.cte += 1
             else:
                 res.eventos += 1
-            res.documentos.append((doc, salvar(doc, empresa.pasta)))
-        for chave in novas:
+            res.documentos.append((doc, caminho))
+        # Mover é idempotente: refaz para TODO cancelamento do lote, inclusive um já registrado numa execução que
+        # caiu antes de mover (o NSU não avançou e o lote veio de novo).
+        for chave in deste_lote:
             self.estado.resolver_resumo(cnpj, chave)                     # resumo de nota cancelada não é pendência
-            mover_para_canceladas(empresa.pasta, chave)
-            res.canceladas += 1
+            try:
+                mover_para_canceladas(empresa.pasta, chave)
+            except OSError as e:
+                res.avisos.append(f'cancelamento de {chave}: não consegui mover o arquivo ({e}) — mover à mão')
+            if chave not in ja_vistas:
+                res.canceladas += 1
 
     # --- 2: Ciência da Operação e download pela chave ---------------------------------------------------------------
     def manifestar_e_baixar(self, empresa: Empresa, cliente: ClienteDistribuicao,
                             manifestacao: Optional[ClienteManifestacao], res: ResultadoEmpresa) -> None:
         cnpj = empresa.cnpj
+        if 'nfe' in res.bloqueado:                                       # acabou de levar 656: não insiste
+            return
         if manifestacao is not None:
-            sem_ciencia = [ch for ch, info in self.estado.resumos(cnpj).items() if not info.get('ciencia')]
+            sem_ciencia = [ch for ch, info in self.estado.resumos(cnpj).items()
+                           if not info.get('ciencia') and info.get('falhas_ciencia', 0) < 3]
             sem_ciencia = sem_ciencia[:self.cfg.max_ciencias_por_execucao]
             for i in range(0, len(sem_ciencia), ClienteManifestacao.POR_LOTE):
                 lote = sem_ciencia[i:i + ClienteManifestacao.POR_LOTE]
-                for r in manifestacao.ciencia(cnpj, lote, self.estado.proximo_id_lote()):
+                try:
+                    retornos = manifestacao.ciencia(cnpj, lote, self.estado.proximo_id_lote())
+                except ErroSefaz as e:                                   # lote recusado: os downloads seguem
+                    res.avisos.append(f'lote de Ciência recusado: {e}')
+                    break
+                for r in retornos:
                     if r.registrado:
                         self.estado.marcar_ciencia(cnpj, r.chave, self.relogio())
                         res.ciencias += 1
-                    else:
+                    else:                                                # depois de 3 recusas, sai da fila
+                        self.estado.contar_falha_ciencia(cnpj, r.chave)
                         res.avisos.append(f'ciência da NF-e {r.chave} não registrada: [{r.cstat}] {r.motivo}')
         com_ciencia = [ch for ch, info in self.estado.resumos(cnpj).items()
                        if info.get('ciencia') and info.get('downloads', 0) < 3]
@@ -156,11 +183,11 @@ class Coletor:
             if ret.cstat == CONSUMO_INDEVIDO:
                 res.avisos.append('NF-e: consumo indevido (656) ao baixar pela chave — o resto fica para depois')
                 return
+            antes = res.nfe
             if ret.cstat == DOCUMENTOS_LOCALIZADOS and ret.docs:
-                antes = res.nfe
                 self._processar(empresa, ret.docs, res)
                 res.baixadas_por_chave += res.nfe - antes
-            else:
+            if res.nfe == antes:                                         # não veio o procNFe: conta a tentativa
                 self.estado.contar_download(cnpj, chave)
                 if self.estado.resumos(cnpj).get(chave, {}).get('downloads', 0) >= 3:
                     res.avisos.append(f'NF-e {chave}: XML completo ainda indisponível após 3 tentativas '
@@ -172,10 +199,13 @@ class Coletor:
             for servico in self.cfg.servicos:
                 try:
                     cliente = ClienteDistribuicao(servico, self.cfg.ambiente, transporte)
+                    cliente.dormir = self.dormir
                     self.distribuir(empresa, servico, cliente, res)
                     if servico == 'nfe':
                         manif = (ClienteManifestacao(self.cfg.ambiente, transporte, assinador)
                                  if self.cfg.manifestar_ciencia and assinador else None)
+                        if manif is not None:
+                            manif.dormir = self.dormir
                         self.manifestar_e_baixar(empresa, cliente, manif, res)
                 except Exception as e:                                   # um serviço falhou: o outro segue
                     log.warning('   %s %s: %s', empresa.razao, NOME_SERVICO[servico], e)
@@ -192,6 +222,10 @@ def abridor_mtls(certificados: dict[str, CertificadoA1], senhas: SenhaProvider) 
             raise RuntimeError('sem certificado A1 válido')
         senha = senhas.senha(empresa.cnpj)
         with sessao_mtls(cert, senha) as sess:
+            # Cadeia ICP-Brasil para conferir o servidor da SEFAZ, se o bundle padrão (certifi) não a tiver.
+            # A verificação nunca é desligada.
+            if os.environ.get('DFE_CA_BUNDLE'):
+                sess.verify = os.environ['DFE_CA_BUNDLE']
             yield TransporteRequests(sess), (lambda el: assinar_elemento(el, cert, senha))
     return abrir
 
@@ -202,6 +236,7 @@ def executar(cfg: Config, empresas: list[Empresa], abrir: Abridor, certificados:
     """Roda o processo para a lista de empresas e devolve os relatórios (um por responsável)."""
     from .relatorio import gerar_relatorio
     estado = Estado(cfg.pasta_estado)
+    estado.conferir_ambiente(cfg.ambiente)
     coletor = Coletor(cfg, estado, dormir, relogio)
     resultados = [] if resultados is None else resultados
     for i, empresa in enumerate(empresas):
@@ -228,5 +263,8 @@ def executar(cfg: Config, empresas: list[Empresa], abrir: Abridor, certificados:
     for resp in sorted({r.empresa.responsavel for r in resultados}):
         do_resp = [r for r in resultados if r.empresa.responsavel == resp]
         nome = f'NF-e e CT-e {nome_seguro(resp)} {agora:%Y-%m-%d %H%M}.xlsx'
-        relatorios.append(gerar_relatorio(do_resp, estado, cfg.pasta_saida / '_relatorios' / nome))
+        try:                                                             # um relatório travado não derruba os outros
+            relatorios.append(gerar_relatorio(do_resp, estado, cfg.pasta_saida / '_relatorios' / nome))
+        except Exception as e:
+            log.error('relatório de %s não foi gerado: %s: %s', resp, type(e).__name__, e)
     return relatorios

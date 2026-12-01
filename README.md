@@ -44,6 +44,10 @@ conhece não é perdido: vai para `_estado/nao_reconhecidos/` e aparece como avi
    registra a **Ciência da Operação** (evento 210210, assinado com o A1 da empresa), baixa cada nota pela chave
    (`consChNFe`) e apaga o resumo. **Sem a opção, ele não manifesta nada**: os resumos ficam na aba *Pendências*.
 6. **Falha isolada.** Erro numa empresa, ou num dos serviços dela, vira pendência no relatório; o robô segue.
+   Documento que não dá para ler ou gravar (arquivo travado, chave inválida) vai para `_estado/nao_reconhecidos/`
+   com aviso, e a fila do NSU continua andando. Erro de certificado (TLS) falha na hora, sem esperar à toa.
+7. **Sem insistir.** Depois de um 656, o robô não manifesta nem baixa nada daquela empresa até a hora passar; Ciência
+   recusada 3 vezes e download que não vem em 3 tentativas saem da fila e vão para a aba *Pendências*.
 
 ### Sobre a Ciência da Operação
 
@@ -104,7 +108,7 @@ python -m robo_dfe --empresas empresas.json --certificados ./certificados --said
 | `--so nfe` / `--so cte` | Só um dos serviços (padrão: os dois) |
 | `--responsavel "Nome"` | Só as empresas daquela pessoa |
 | `--manifestar-ciencia` | Registra a Ciência da Operação nos resumos e baixa o XML completo |
-| `--homologacao` | Ambiente de homologação da SEFAZ (para validar a instalação com um certificado real) |
+| `--homologacao` | Ambiente de homologação da SEFAZ (para validar a instalação com um certificado real). Tudo vai para `<saida>/HOMOLOGACAO/`, com estado próprio: o NSU de teste nunca adianta o de produção, e um estado de um ambiente recusa rodar no outro |
 
 **`empresas.json`**: o mesmo do robô de NFS-e (ver [`exemplos/empresas.exemplo.json`](exemplos/empresas.exemplo.json)).
 O código IBGE do município dá a UF, que vai no `cUFAutor` do pedido.
@@ -117,6 +121,9 @@ arquivo, código ou log.
 `RAZÃO:CNPJ` ou `otherName` ICP-Brasil). De cada empresa, vale o certificado válido que vence por último. O caminho
 só define a ordem das senhas a tentar, e cada senha distinta é tentada uma vez por arquivo. A aba *Empresas* mostra
 "válido até…", "vence em … — renovar" (30 dias) ou "VENCIDO em … — renovar".
+
+**Cadeia da SEFAZ**: o servidor da SEFAZ é sempre conferido. Se o bundle padrão de autoridades não tiver a
+cadeia ICP-Brasil, aponte `DFE_CA_BUNDLE` para um `.pem` com ela; a verificação nunca é desligada.
 
 **Agendamento**: por causa da regra de 1 hora, rodar de hora em hora (Agendador de Tarefas do Windows, cron ou n8n)
 é seguro: quem ainda está na janela é pulado sem consultar.
@@ -138,6 +145,8 @@ Um Excel por responsável, a cada execução, com três abas:
   prefixo, como o leiaute da NF-e pede. O `envEvento` é montado e assinado **como documento próprio** e só depois
   entra no envelope SOAP; assinar já dentro do envelope poria o namespace do SOAP no digest (rejeição 297).
 - Nada do certificado entra em log ou no relatório.
+- XML lido com parser sem entidades externas e sem rede. Arquivo gravado em `.tmp` e trocado no fim: uma queda no
+  meio não deixa XML pela metade.
 
 ## Arquitetura
 
@@ -164,7 +173,7 @@ demonstração e nos testes, a SEFAZ simulada. O código que monta e lê o SOAP 
 python -m unittest discover -s tests -t . -v
 ```
 
-51 testes, sem rede, em pastas temporárias:
+62 testes, sem rede, em pastas temporárias:
 
 | Arquivo | Cobre |
 |---|---|
@@ -172,6 +181,7 @@ python -m unittest discover -s tests -t . -v
 | `test_sefaz.py` | Pedido de distribuição da NF-e e do CT-e (namespaces, versão, NSU com 15 dígitos, `consNSU`, `consChNFe`), leitura do retorno, fila vazia, SOAP Fault, novas tentativas e desistência, lote da Ciência (Id, `cOrgao` 91, limite de 20, assinatura conferida no envEvento destacado), retorno dos eventos (135, 573, rejeição) |
 | `test_certificado.py` | CNPJ pelo CN e pelo `otherName`, escolha do que vence por último, vencidos, uma abertura por `.pfx`, senha `DFE_`/`NFSE_`, situação, PEM apagado, assinatura e adulteração |
 | `test_estado_e_pastas.py` | NSU que não volta, janela de 1 hora, ciclo do resumo, persistência e gravação atômica; competência; pasta do mês reaproveitada; subpastas; nome do arquivo; sem sobrescrever; resumo substituído; cancelamento movido; caminho longo |
+| `test_robustez.py` | Erro de TLS falha na hora (sem esperar), nada de Ciência nem download depois de um 656, Ciência recusada sai da fila depois de 3 vezes, lote de Ciência recusado não impede os downloads, download que volta só o resumo conta a tentativa, documento que não grava vai para quarentena e a fila anda, cancelamento registrado mas não movido é refeito, competência pela chave, chave inválida recusada, gravação atômica, entrada própria (tpNF 0), nome do tomador no `toma4`, XML com entidade externa não resolvida, estado de um ambiente só |
 | `test_orquestrador.py` | Contra a SEFAZ simulada: primeira execução completa, regra de 1 hora (nenhuma chamada dentro da janela), 656, teto de consultas, Ciência e download pela chave, cancelamento que chega depois da nota, documento desconhecido guardado, falha isolada, um serviço só, relatório; a demonstração três vezes; a linha de comando |
 
 ## Limitações
@@ -185,6 +195,10 @@ python -m unittest discover -s tests -t . -v
   antigo pode ficar indisponível ("conferir no portal").
 - **Saídas.** As notas que a própria empresa emite vêm do sistema emissor dela; pela distribuição, o robô organiza as
   que a SEFAZ entregar.
+- **Uma execução por vez.** Não rode duas instâncias na mesma pasta de saída ao mesmo tempo (o estado não tem trava).
+- **Chave privada em arquivo temporário.** Durante a sessão mTLS, a chave fica num PEM temporário que é apagado no
+  fim; um desligamento abrupto no meio pode deixá-lo na pasta temporária do usuário (`mtls_*`). Rode o robô com um
+  usuário de serviço próprio.
 - **Sem DANFE/DACTE em PDF.** O robô guarda o XML, que é o documento fiscal; a impressão é do sistema contábil.
 
 ## Licença

@@ -46,7 +46,10 @@ def main(argv=None) -> int:
     senhas = SenhaDoAmbiente()
     vencidos: dict = {}
     certs = certificados_por_cnpj(a.certificados, senhas, [e.cnpj for e in empresas], vencidos)
-    cfg = Config(pasta_saida=a.saida, pasta_estado=a.saida / '_estado',
+    # Homologação tem NSU, janela e documentos PRÓPRIOS (fictícios): fica numa árvore separada, para nunca
+    # adiantar o NSU de produção nem misturar notas de teste nas pastas dos clientes.
+    raiz = a.saida / 'HOMOLOGACAO' if a.homologacao else a.saida
+    cfg = Config(pasta_saida=raiz, pasta_estado=raiz / '_estado',
                  ambiente=HOMOLOGACAO if a.homologacao else PRODUCAO, manifestar_ciencia=a.manifestar_ciencia,
                  servicos=(a.so,) if a.so else ('nfe', 'cte'))
     for r in executar(cfg, empresas, abridor_mtls(certs, senhas), certificados=certs, vencidos=vencidos):
